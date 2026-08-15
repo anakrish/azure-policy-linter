@@ -76,6 +76,27 @@ policylinter policy.json --rule-set <RuleSetName> --rule-set default
 
 Each rule has a corresponding documentation file in the [docs/Rules/](docs/Rules/) directory.
 
+### Rego rules
+
+Rules can also be written in Rego and loaded from a directory when `regorus` is installed:
+
+```
+policylinter policy.json --rego-rules ./rego-rules
+```
+
+[`rego-rules/`](rego-rules/) holds a Rego expression of every rule the linter ships in C#, reporting
+the same identifier, severity, message and source location. It is opt-in: without `--rego-rules`,
+Rego is not invoked, and findings from a bundle are added to - not substituted for - the findings the
+C# rules produce.
+
+The CLI looks for `regorus` on `PATH`, in `~/.cargo/bin/regorus`, or at the path specified by
+`REGORUS_PATH`. If `--rego-rules` is specified and `regorus` is unavailable, the command exits with
+an error.
+
+A bundle must define `data.policy_linter.findings` as a set or array of findings. See
+[rego-rules/README.md](rego-rules/README.md) for the input document, the finding contract, and how
+the bundle is organized.
+
 ### Help
 ```
 policylinter --help

@@ -27,6 +27,11 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
         private ITypeMetadata Metadata { get; }
 
         /// <summary>
+        /// The Rego rules to evaluate alongside the C# rules, if any were supplied.
+        /// </summary>
+        private RegoRuleRunner? RegoRules { get; }
+
+        /// <summary>
         /// Dictionary to store rules by their target type.
         /// </summary>
         private readonly Dictionary<Type, List<ILinterRule>> rulesByTargetType = new();
@@ -36,9 +41,11 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
         /// </summary>
         /// <param name="rules">The rules to evaluate.</param>
         /// <param name="metadata">The resource type metadata container.</param>
-        public PolicyLinter(ILinterRule[] rules, ITypeMetadata metadata)
+        /// <param name="regoRules">The optional Rego rule bundle to evaluate in addition to the rules.</param>
+        public PolicyLinter(ILinterRule[] rules, ITypeMetadata metadata, RegoRuleRunner? regoRules = null)
         {
             this.Metadata = metadata ?? throw new ArgumentNullException(nameof(metadata));
+            this.RegoRules = regoRules;
             this.PopulateRulesDictionary(rules);
         }
 
@@ -79,6 +86,11 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
                 };
 
                 policyDefinition.Visit(visitor);
+
+                if (this.RegoRules != null)
+                {
+                    results.AddRange(this.RegoRules.Evaluate(rawPolicyDefinition, policyDefinition, filePath));
+                }
 
                 return results.ToArray();
             }

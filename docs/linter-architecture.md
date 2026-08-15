@@ -105,6 +105,8 @@ Rules are discovered by scanning their containing assembly. No need to perform a
 
 `src/PolicyLinter.Core/PolicyLinter.cs` is the orchestration class. Its constructor takes a `rules` array and a `TypeMetadata`, builds a dictionary keyed by each rule's `T`, and exposes `Lint(rawJson, filePath?)`. `Lint` parses, sets up the context, walks the tree by calling `policyDefinition.Visit(visitor)`, and returns aggregated `LinterOutput[]`.
 
+The constructor also takes an optional `RegoRuleRunner`. When one is supplied, `Lint` evaluates it after the C# rules and appends its findings to the same array - see *Rego rules* below.
+
 ## Expression tree traversal
 
 All policy expressions in the tree derive from `PolicyExpression`, which has a `Parent` reference, allowing a linter rule to climb up the tree and inspect the parents if necessary.
@@ -125,10 +127,11 @@ public record LinterOutput(
     int? LinePosition = null,
     string Description = "",
     string Path = "",
-    string DocumentationUrl = "");
+    string DocumentationUrl = "",
+    JToken? Details = null);
 ```
 
-`CreateError`/`CreateWarning`/`CreateInformational` on the linter rule base class construct this record for you. The fields you don't pass explicitly come from the rule's metadata or from the `PolicyExpression?` you pass in: `LineNumber`, `LinePosition`, and `Path` on which the rule output applies. **Pass the most specific node** to get the most precise diagnostic location. `DocumentationUrl` can be taken from the rule's `DocumentationUrl` property.
+`CreateError`/`CreateWarning`/`CreateInformational` on the linter rule base class construct this record for you. They never set `Details` - it exists for findings that come from outside the C# rules (today, Rego rules) and want to attach structured, rule-specific data alongside the message. The fields you don't pass explicitly come from the rule's metadata or from the `PolicyExpression?` you pass in: `LineNumber`, `LinePosition`, and `Path` on which the rule output applies. **Pass the most specific node** to get the most precise diagnostic location. `DocumentationUrl` can be taken from the rule's `DocumentationUrl` property.
 
 **Use structured placeholders.** `Description` is produced by `string.Format(descriptionFormat, descriptionParams)`. The intended shape: a template fixed at rule construction (`"The field alias: '{0}' maps to ... resource type: '{1}'"`) with positional args filled in at finding time. This keeps the message shape inspectable from the rule's static metadata and makes findings from the same rule consistent.
 
@@ -136,7 +139,7 @@ A handful of rules use a passthrough format (`descriptionFormat: "{0}"`) and syn
 
 ### Console vs JSON output
 
-The console formatter prints per finding: the title colored by severity (Error/Critical red, Warning yellow, Informational blue), then `Identifier: <id>` in dark gray, then `Line: <n>, Position: <n>, Path: <path>` if any of those is populated, then `Documentation: <url>` when a documentation URL is present, then the description. Category and the literal severity name aren't printed to the console - color is the only severity signal.
+The console formatter prints per finding: the title colored by severity (Error/Critical red, Warning yellow, Informational blue), then `Identifier: <id>` in dark gray, then `Line: <n>, Position: <n>, Path: <path>` if any of those is populated, then `Documentation: <url>` when a documentation URL is present, then the description, then `Details: <json>` when the finding carries structured details. Category and the literal severity name aren't printed to the console - color is the only severity signal.
 
 JSON output (`-o file.json`) writes the full record dictionary keyed by the original input file path, with camelCase property names and enums serialized as their string names. CI pipelines should read JSON; humans get the console.
 
@@ -251,6 +254,34 @@ Description:    "Parameter 'effect' defaults to 'deny', an enforcement effect.
 DocumentationUrl: "<docs/Rules base>/risky-effect-parameter-default-value.md"
 ```
 
+## Rego rules
+
+The same rule set is also expressed in Rego, in `rego-rules/`. It's opt-in: `--rego-rules <dir>` on
+the CLI, or a `RegoRuleRunner` passed to the `PolicyLinter` constructor. Nothing evaluates Rego
+otherwise.
+
+Two pieces in `src/PolicyLinter.Core/`:
+
+- **`RegoPolicyProjection`** projects the parsed `PolicyDefinition` into the JSON document Rego rules
+  evaluate. It walks the tree with the same `PolicyExpressionVisitor` the engine uses, so the nodes a
+  Rego rule sees are the expressions a C# rule targeting that node type would be dispatched, in the
+  same order. Each node's `id` is its index in the projected array, and structural links between
+  nodes (`operatorId`, `conditionIds`, `effectId`, ...) are ids, so a Rego rule follows the typed
+  tree by array lookup rather than by parsing paths. Everything the linter already resolved - alias
+  metadata, whether a reference resolves to a field, a template expression's function name - is
+  projected rather than recomputed in Rego.
+- **`RegoRuleRunner`** finds the `regorus` executable (`PATH`, `~/.cargo/bin/regorus`, or
+  `REGORUS_PATH`), evaluates `data.policy_linter.findings` over every `.rego` file in the bundle, and
+  maps each finding onto a `LinterOutput`.
+
+The shipped bundle mirrors the C# rules exactly - same identifier, title, category, severity, message
+and location - which is what makes it testable: `RegoRuleBundleTests` lints a set of policies with
+both and asserts the findings are equal. Anything that can't be expressed against the projection, or
+that behaves differently, is listed under *Parity* in `rego-rules/README.md`.
+
+When you change a rule's behavior or its message, change its Rego counterpart in the same commit;
+the parity test fails otherwise (when `regorus` is installed - it skips when it isn't).
+
 ## Testing
 
 Tests are xUnit + FluentAssertions. They live in `src/Tests/`, split into three folders: `Common/` (shared mocks like `MockTypeMetadata` and `MockLinterRules`), `LinterTests/` (the engine, parsing, metadata, serialization, and CLI tests), and `RuleTests/` (one file per rule). Each rule's tests live in their own `RuleTests/<RuleName>Tests.cs`, in a class named `<RuleName>Tests`.
@@ -340,7 +371,8 @@ The mechanical checklist:
 2. **Add the rule class.** Public sealed, derives from `LinterRule<T>` for your chosen target type, parameterless ctor calls `base(identifier, category, title, descriptionFormat, applyToDerivedTypes: false)`. Add `[RuleSet("...")]` unless it's a `default` rule. Namespace is `Microsoft.Azure.Policy.PolicyLinter.Core.Rules.<Subfolder>`.
 3. **Add tests** in `src/Tests/RuleTests/<RuleName>Tests.cs` (a class named `<RuleName>Tests`). At minimum one negative and one positive case.
 4. **Add a documentation file** at `docs/Rules/<rule-identifier>.md`. Structure per `linter-rule-design.md`.
-5. **Run the CLI** against a test policy to confirm the rule fires (or doesn't).
+5. **Add the Rego counterpart** at `rego-rules/rules/<rule-identifier>.rego`, reporting the same identifier, severity, message and location. See `rego-rules/README.md`.
+6. **Run the CLI** against a test policy to confirm the rule fires (or doesn't).
 
 ## Related docs
 

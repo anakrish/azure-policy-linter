@@ -5,6 +5,8 @@
 
 namespace Microsoft.Azure.Policy.PolicyLinter.Core.Rules.Contracts
 {
+    using Newtonsoft.Json.Linq;
+
     /// <summary>
     /// Represents the output of a linter rule.
     /// </summary>
@@ -17,6 +19,7 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core.Rules.Contracts
     /// <param name="Description">The description</param>
     /// <param name="Path">The path to the location in the policy definition that the output is referring to.</param>
     /// <param name="DocumentationUrl">The URL of the documentation page for the rule that produced this output.</param>
+    /// <param name="Details">Optional structured, rule-specific reporting details.</param>
     public record LinterOutput(
         string RuleIdentifier,
         string Title,
@@ -26,5 +29,6 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core.Rules.Contracts
         int? LinePosition = null,
         string Description = "",
         string Path = "",
-        string DocumentationUrl = "");
+        string DocumentationUrl = "",
+        JToken? Details = null);
 }

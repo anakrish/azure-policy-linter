@@ -1,0 +1,14 @@
+{
+  "properties": {
+    "displayName": "Protect role assignments",
+    "policyRule": {
+      "if": {
+        "field": "type",
+        "equals": "Microsoft.Authorization/roleAssignments"
+      },
+      "then": {
+        "effect": "deny"
+      }
+    }
+  }
+}

@@ -53,6 +53,11 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Cli
                 aliases: new string[] { "--rule-set", "-r" },
                 description: "One or more rule set names to apply. If not specified, the default rule set is applied. Use --list-rule-sets to see available sets.");
             ruleSetsOption.IsRequired = false;
+
+            var regoRulesOption = new Option<DirectoryInfo?>(
+                aliases: new string[] { "--rego-rules" },
+                description: "Directory containing Rego rule files. Requires the regorus executable.");
+            regoRulesOption.IsRequired = false;
 #pragma warning restore CA1861 // Avoid constant arrays as arguments
 
             var rootCommand = new RootCommand("A linter for Azure Policy definitions that identifies issues and provides best practice recommendations.");
@@ -61,8 +66,9 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Cli
             rootCommand.AddOption(outputOption);
             rootCommand.AddOption(listRuleSetsOption);
             rootCommand.AddOption(ruleSetsOption);
+            rootCommand.AddOption(regoRulesOption);
 
-            rootCommand.SetHandler(async (string[] files, FileInfo? outputFile, bool listRuleSets, string[]? ruleSets) =>
+            rootCommand.SetHandler(async (string[] files, FileInfo? outputFile, bool listRuleSets, string[]? ruleSets, DirectoryInfo? regoRules) =>
             {
                 if (listRuleSets)
                 {
@@ -79,8 +85,9 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Cli
                 await Program.RunLinter(
                     filePaths: files,
                     outputFile: outputFile?.FullName,
-                    ruleSets: ruleSets).ConfigureAwait(false);
-            }, filesArgument, outputOption, listRuleSetsOption, ruleSetsOption);
+                    ruleSets: ruleSets,
+                    regoRulesDirectory: regoRules?.FullName).ConfigureAwait(false);
+            }, filesArgument, outputOption, listRuleSetsOption, ruleSetsOption, regoRulesOption);
 
             return await rootCommand.InvokeAsync(args).ConfigureAwait(false);
         }
@@ -91,7 +98,8 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Cli
         /// <param name="filePaths">The file paths to lint.</param>
         /// <param name="outputFile">The optional output file path.</param>
         /// <param name="ruleSets">The optional rule set names to filter by.</param>
-        private static async Task RunLinter(string[] filePaths, string? outputFile, string[]? ruleSets)
+        /// <param name="regoRulesDirectory">The optional directory holding a Rego rule bundle to evaluate as well.</param>
+        private static async Task RunLinter(string[] filePaths, string? outputFile, string[]? ruleSets, string? regoRulesDirectory)
         {
             if (filePaths.Length > Program.MaxFileLimit)
             {
@@ -119,7 +127,24 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Cli
 
             Program.PrintRuleSetInfo(ruleSets: ruleSets);
 
-            var linter = new PolicyLinter(rules: rules, metadata: metadata);
+            RegoRuleRunner? regoRules = null;
+            if (regoRulesDirectory != null)
+            {
+                try
+                {
+                    regoRules = new RegoRuleRunner(rulesDirectory: regoRulesDirectory);
+                }
+                catch (Exception ex) when (
+                    ex is ArgumentException ||
+                    ex is DirectoryNotFoundException ||
+                    ex is InvalidOperationException)
+                {
+                    Program.Error($"Unable to configure Rego rules: {ex.Message}");
+                    Environment.Exit(1);
+                }
+            }
+
+            var linter = new PolicyLinter(rules: rules, metadata: metadata, regoRules: regoRules);
 
             var uniqueFilePaths = absoluteToInputPaths.Keys.ToArray();
             var allResults = await Program.ProcessFiles(filePaths: uniqueFilePaths, linter: linter).ConfigureAwait(false);
@@ -386,6 +411,10 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Cli
                 }
 
                 Console.WriteLine(result.Description);
+                if (result.Details != null)
+                {
+                    Console.WriteLine($"Details: {result.Details.ToString(Formatting.None)}");
+                }
                 Console.WriteLine();
             }
         }
