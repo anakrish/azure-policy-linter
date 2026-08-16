@@ -5,8 +5,9 @@
 # `conditionIds`, ...) are ids. Everything here is a lookup over that array.
 package policy_linter.lib.tree
 
-# Every node of a given kind, in policy visit order.
-of_kind(kind) := [candidate | some candidate in input.nodes; candidate.kind == kind]
+# Every node of a given kind, in policy visit order. The projection indexes the node ids by kind, so
+# this is a lookup rather than a scan.
+of_kind(kind) := [input.nodes[id] | some id in object.get(input.nodesByKind, kind, [])]
 
 # The node a link points at. Undefined when the link is absent.
 node(id) := input.nodes[id]
@@ -36,18 +37,12 @@ parameters := {lower(parameter.name): parameter | some parameter in of_kind("Par
 # Whether a leaf condition addresses the named field, e.g. tree.is_field_condition(leaf, "type").
 is_field_condition(leaf, name) if lower(field_reference(leaf).identifier) == lower(name)
 
-# A field alias addresses a property of the evaluated resource; a plain field ("type", "tags.x")
-# doesn't. Mirrors FieldPathHelper.IsFieldAlias.
-is_field_alias(identifier) if {
-	not startswith(lower(identifier), "tags")
-	count([segment | some segment in split(identifier, "/"); segment != ""]) > 1
-}
-
-# References to a resolved field alias - what every alias rule iterates.
+# References to a resolved field alias - what every alias rule iterates. Whether an identifier is an
+# alias rather than a plain field ("type", "tags.x") is the linter's answer, not one recomputed here.
 alias_references := [reference |
 	some reference in of_kind("Reference")
 	reference.isResolvedFieldReference
-	is_field_alias(reference.identifier)
+	reference.isFieldAlias
 ]
 
 # The property is a bare "[parameters('name')]" reference to a declared String parameter - the shape
@@ -64,6 +59,7 @@ simple_parameter(property) := {"name": expression.parameterName, "parameter": pa
 # The number of enclosing 'not' quantifiers. An odd count inverts what the condition selects.
 negations(expression) := count([segment | some segment in expression.pathSegments; lower(segment) == "not"])
 
-# Whether a node sits inside a subtree. Every node's path is its parent's path plus its own segment,
-# so a prefix match is containment.
-within(root, descendant) if startswith(descendant.path, root.path)
+# A subtree: the node and everything the linter visits from it, in policy visit order. Ids are
+# assigned in visit order, so a subtree is a contiguous id range - the Rego equivalent of visiting an
+# expression with a C# rule's visitor.
+subtree(root) := [input.nodes[id] | some id in numbers.range(root.id, root.lastDescendantId)]

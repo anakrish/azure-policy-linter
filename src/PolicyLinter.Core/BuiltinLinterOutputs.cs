@@ -113,5 +113,23 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
                 Category: Category.Linter,
                 Description: $"Failed to read file '{filePath}': {errorMessage}");
         }
+
+        /// <summary>
+        /// Creates a linter output indicating that the Rego rule bundle could not be evaluated.
+        /// </summary>
+        /// <remarks>
+        /// The Rego bundle adds rules, it doesn't replace the C# ones, so a bundle that fails to evaluate
+        /// is reported as one more finding rather than being allowed to discard the rest of the results.
+        /// </remarks>
+        /// <param name="errorMessage">What went wrong.</param>
+        public static LinterOutput RegoRuleEvaluationFailure(string errorMessage)
+        {
+            return new LinterOutput(
+                RuleIdentifier: "system-rule",
+                Title: "Rego Rule Evaluation Failure",
+                Severity: Severity.Critical,
+                Category: Category.Linter,
+                Description: $"Failed to evaluate the Rego rule bundle: {errorMessage}. The findings from the linter's own rules are unaffected.");
+        }
     }
 }

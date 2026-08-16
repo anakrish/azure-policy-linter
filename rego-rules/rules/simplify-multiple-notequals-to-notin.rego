@@ -1,6 +1,7 @@
 package policy_linter.rules.simplify_multiple_notequals_to_notin
 
 import data.policy_linter.lib.report
+import data.policy_linter.lib.text
 import data.policy_linter.lib.tree
 
 rule := {
@@ -22,19 +23,17 @@ findings contains finding if {
 		is_not_equals_on_literal_field(condition)
 	]
 
-	some position, condition in candidates
-	field_name := tree.field(condition).value
-	not repeats_earlier_field(candidates, position, field_name)
+	field_names := [tree.field(condition).value | some condition in candidates]
 
-	conditions_on_field := count([other |
-		some other in candidates
-		lower(tree.field(other).value) == lower(field_name)
-	])
+	some position, field_name in field_names
+	not text.repeats_earlier(field_names, position)
+
+	conditions_on_field := count([other | some other in field_names; lower(other) == lower(field_name)])
 	conditions_on_field >= 2
 
 	finding := report.finding(
 		rule,
-		condition,
+		candidates[position],
 		sprintf(
 			"The 'allOf' contains %d 'notEquals' conditions on field '%s' that can be simplified to a single 'notIn' condition.",
 			[conditions_on_field, field_name],
@@ -46,10 +45,4 @@ is_not_equals_on_literal_field(condition) if {
 	condition.kind == "LeafCondition"
 	tree.field(condition).hasLiteralValue
 	lower(tree.operator(condition).name) == "notequals"
-}
-
-repeats_earlier_field(candidates, position, field_name) if {
-	some earlier, other in candidates
-	earlier < position
-	lower(tree.field(other).value) == lower(field_name)
 }

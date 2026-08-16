@@ -15,7 +15,8 @@ rule := {
 exact_match_operator := {"matchinsensitively": "equals", "notmatchinsensitively": "notEquals"}
 
 # The pattern characters a match operand can hold. Without any of them the pattern matches exactly
-# one string, case-insensitively, which is what equals/notEquals say directly.
+# one string, case-insensitively, which is what equals/notEquals say directly. The pattern is the
+# operand as the linter stringifies it, which is also what the message quotes.
 pattern_characters := ["#", "?", "."]
 
 findings contains finding if {
@@ -24,9 +25,8 @@ findings contains finding if {
 	replacement := exact_match_operator[lower(operator.name)]
 
 	operator.hasLiteralValue
-	is_string(operator.value)
 	every character in pattern_characters {
-		not contains(operator.value, character)
+		not contains(operator.stringValue, character)
 	}
 
 	finding := report.finding(
@@ -34,7 +34,7 @@ findings contains finding if {
 		operator,
 		sprintf(
 			"The condition uses the '%s' operator with value '%s' which contains none of '#', '?', or '.'. Use '%s' for exact matching.",
-			[operator.name, operator.value, replacement],
+			[operator.name, operator.stringValue, replacement],
 		),
 	)
 }

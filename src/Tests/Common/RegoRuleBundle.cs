@@ -59,6 +59,15 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
         public static bool IsEvaluable => RegoRuleBundle.Runner.Value != null;
 
         /// <summary>
+        /// Throws when the regorus executable isn't available for Rego parity tests.
+        /// </summary>
+        public static void EnsureEvaluable()
+        {
+            _ = RegoRuleBundle.Runner.Value
+                ?? throw new InvalidOperationException("The regorus executable isn't installed.");
+        }
+
+        /// <summary>
         /// The identifiers of the rules the bundle ships, one per rule file.
         /// </summary>
         public static string[] RuleIdentifiers => System.IO.Directory

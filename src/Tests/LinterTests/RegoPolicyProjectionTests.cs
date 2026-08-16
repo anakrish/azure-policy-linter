@@ -38,6 +38,20 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
                     ""metadata"": { ""displayName"": ""Effect"" }
                   }
                 },
+                ""externalEvaluationEnforcementSettings"": {
+                  ""missingTokenAction"": ""Audit"",
+                  ""resultLifespan"": ""PT10M"",
+                  ""roleDefinitionIds"": [
+                    ""/providers/Microsoft.Authorization/roleDefinitions/4d97b98b-1d4f-4787-a291-c67834d212e7""
+                  ],
+                  ""endpointSettings"": {
+                    ""kind"": ""Rest"",
+                    ""details"": {
+                      ""url"": ""https://example.test/endpoint"",
+                      ""audience"": ""https://example.test""
+                    }
+                  }
+                },
                 ""policyRule"": {
                   ""if"": {
                     ""allOf"": [
@@ -54,6 +68,30 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
                     ]
                   },
                   ""then"": { ""effect"": ""[parameters('effect')]"" }
+                }
+              }
+            }";
+
+        /// <summary>
+        /// A policy whose operands cover every value kind the projection classifies, and whose effect is a
+        /// language expression the linter can fold on its own.
+        /// </summary>
+        private const string OperandPolicyDefinition = @"
+            {
+              ""properties"": {
+                ""mode"": ""All"",
+                ""metadata"": { ""version"": ""1.0.0"" },
+                ""policyRule"": {
+                  ""if"": {
+                    ""allOf"": [
+                      { ""field"": ""type"", ""in"": [ ""Microsoft.Storage/storageAccounts"" ] },
+                      { ""field"": ""tags.created"", ""greater"": ""2024-01-01T00:00:00Z"" },
+                      { ""field"": ""tags.count"", ""greater"": 5 },
+                      { ""value"": true, ""equals"": ""True"" },
+                      { ""value"": ""[field(parameters('aliasName'))]"", ""equals"": ""x"" }
+                    ]
+                  },
+                  ""then"": { ""effect"": ""[concat('au', 'dit')]"" }
                 }
               }
             }";
@@ -84,6 +122,50 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
         }
 
         [Fact]
+        public void RegoPolicyProjection_StructuralLinks_MakeEverySubtreeAContiguousIdRange()
+        {
+            var nodes = RegoPolicyProjectionTests.Project(RegoPolicyProjectionTests.PolicyDefinition)["nodes"]!;
+            var childIds = nodes.Select(node => node["childIds"]!.Values<int>().ToArray()).ToArray();
+
+            nodes[0].Value<int?>("parentId").Should().BeNull("the policy definition is the root");
+            nodes[0].Value<int>("lastDescendantId").Should().Be(nodes.Count() - 1, "every node hangs off the root");
+
+            foreach (var (node, id) in nodes.Select((node, id) => (node, id)))
+            {
+                RegoPolicyProjectionTests.Descendants(childIds, id).Should().Equal(
+                    Enumerable.Range(id + 1, node.Value<int>("lastDescendantId") - id),
+                    "Rego tests containment by comparing a node's id against the subtree's id range");
+            }
+
+            childIds
+                .SelectMany((ids, parentId) => ids.Select(childId => (childId, parentId)))
+                .Should().OnlyContain(
+                    link => nodes[link.childId].Value<int?>("parentId") == link.parentId,
+                    "parentId is the inverse of childIds");
+        }
+
+        [Fact]
+        public void RegoPolicyProjection_NodesByKind_IndexesEveryNodeUnderItsKind()
+        {
+            var input = RegoPolicyProjectionTests.Project(RegoPolicyProjectionTests.PolicyDefinition);
+            var nodes = input["nodes"]!;
+
+            var index = ((JObject)input["nodesByKind"]!).Properties().ToArray();
+
+            index.Select(kind => kind.Name).Should().Contain(new[] { "PolicyDefinition", "LeafCondition", "Reference" });
+            foreach (var kind in index)
+            {
+                var ids = kind.Value.Values<int>().ToArray();
+
+                ids.Should().BeInAscendingOrder("a rule iterating a kind sees the nodes in policy visit order");
+                ids.Should().OnlyContain(id => nodes[id].Value<string>("kind") == kind.Name);
+            }
+
+            index.SelectMany(kind => kind.Value.Values<int>())
+                .Should().BeEquivalentTo(Enumerable.Range(0, nodes.Count()), "every node is indexed exactly once");
+        }
+
+        [Fact]
         public void RegoPolicyProjection_LeafCondition_LinksItsFieldAndOperator()
         {
             var nodes = RegoPolicyProjectionTests.Project(RegoPolicyProjectionTests.PolicyDefinition)["nodes"]!;
@@ -95,6 +177,8 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
             var field = nodes[leaf.Value<int>("fieldId")];
             field.Value<string>("name").Should().Be("field");
             field.Value<string>("value").Should().Be("type");
+            field.Value<string>("stringValue").Should().Be("type");
+            field.Value<string>("valueKind").Should().Be("string");
             field.Value<bool>("hasLiteralValue").Should().BeTrue();
 
             var fieldReference = nodes[field.Value<int>("fieldReferenceId")];
@@ -105,6 +189,8 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
             var conditionOperator = nodes[leaf.Value<int>("operatorId")];
             conditionOperator.Value<string>("name").Should().Be("equals");
             conditionOperator.Value<string>("value").Should().Be("Microsoft.Storage/storageAccounts");
+            conditionOperator.Value<string>("stringValue").Should().Be("Microsoft.Storage/storageAccounts");
+            conditionOperator.Value<string>("valueKind").Should().Be("string");
             conditionOperator.Value<string>("path").Should().Be("properties.policyRule.if.allOf[0].equals");
 
             leaf.Value<int?>("valueId").Should().BeNull();
@@ -146,6 +232,8 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
                 .Should().Be("Microsoft.Network/virtualNetworks/subnets[*]");
             nodes[count.Value<int>("whereId")].Value<string>("path")
                 .Should().Be("properties.policyRule.if.allOf[3].count.where");
+            count["scope"]!.Value<string>("type").Should().Be("Field");
+            count["scope"]!.Value<string>("identifier").Should().Be("Microsoft.Network/virtualNetworks/subnets[*]");
         }
 
         [Fact]
@@ -176,7 +264,38 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
             expression.Value<string>("kind").Should().Be("TemplateLanguageExpression");
             expression.Value<string>("expression").Should().Be("[parameters('effect')]");
             expression.Value<string>("functionName").Should().Be("parameters");
+            expression.Value<string>("referenceKind").Should().Be("PolicyParameterName");
             expression.Value<string>("parameterName").Should().Be("effect");
+            expression.Value<bool>("hasUnresolvedReferences").Should().BeFalse();
+            expression.Value<string>("evaluatedStringValue").Should().BeNull();
+        }
+
+        [Fact]
+        public void RegoPolicyProjection_Property_ClassifiesItsValueAndFoldsStaticExpressions()
+        {
+            var nodes = RegoPolicyProjectionTests.Project(RegoPolicyProjectionTests.OperandPolicyDefinition)["nodes"]!;
+
+            // Rego can't tell a date from a string or reproduce .NET's date parsing, so the linter classifies
+            // the value for it.
+            var valueKinds = nodes
+                .Where(node => node.Value<string>("kind") == "Property")
+                .ToDictionary(node => node.Value<string>("path")!, node => node.Value<string>("valueKind")!);
+
+            valueKinds["properties.mode"].Should().Be("string");
+            valueKinds["properties.metadata"].Should().Be("object");
+            valueKinds["properties.policyRule.if.allOf[0].in"].Should().Be("array");
+            valueKinds["properties.policyRule.if.allOf[1].greater"].Should().Be("date");
+            valueKinds["properties.policyRule.if.allOf[2].greater"].Should().Be("number");
+            valueKinds["properties.policyRule.if.allOf[3].value"].Should().Be("boolean");
+
+            var expressions = nodes
+                .Where(node => node.Value<string>("kind") == "TemplateLanguageExpression")
+                .ToDictionary(node => node.Value<string>("expression")!, node => node);
+
+            expressions["[concat('au', 'dit')]"].Value<string>("evaluatedStringValue").Should().Be("audit");
+            expressions["[field(parameters('aliasName'))]"].Value<bool>("hasUnresolvedReferences").Should().BeTrue();
+            expressions["[field(parameters('aliasName'))]"].Value<string>("evaluatedStringValue").Should().BeNull(
+                "an expression the linter can't resolve has no value to fold");
         }
 
         [Fact]
@@ -187,6 +306,10 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
             var alias = RegoPolicyProjectionTests.Single(nodes, node =>
                 node.Value<string>("identifier") == "Microsoft.Storage/storageAccounts/minimumTlsVersion");
 
+            alias.Value<bool>("isFieldAlias").Should().BeTrue();
+            alias.Value<bool>("isArrayAlias").Should().BeFalse();
+            alias.Value<string>("aliasResourceType").Should().Be("Microsoft.Storage/storageAccounts");
+
             var metadata = alias["resourcePropertyMetadata"]!;
             metadata.Should().NotBeEmpty();
             metadata.Should().OnlyContain(group => group.Value<string>("resourceType") == "Microsoft.Storage/storageAccounts");
@@ -194,10 +317,42 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
             metadata.Should().Contain(group => group.Value<bool>("exists") && group.Value<string>("type") == "String");
 
             var requestContext = RegoPolicyProjectionTests.Single(nodes, node =>
+                node.Value<string>("kind") == "Reference" &&
                 node.Value<string>("referenceKind") == "RequestContextProperty");
 
+            requestContext.Value<bool>("isFieldAlias").Should().BeFalse();
+            requestContext.Value<bool>("isArrayAlias").Should().BeFalse();
+            requestContext.Value<string>("aliasResourceType").Should().BeNull();
+            requestContext["resolutionDependencyIds"]!.Should().BeEquivalentTo(new JArray());
+            requestContext["referencedCountExpressionScope"]!.Type.Should().Be(JTokenType.Null);
             requestContext["propertySelectionPath"]!.Value<bool>("isResolved").Should().BeTrue();
             requestContext["propertySelectionPath"]!["path"].Should().BeEquivalentTo(new JArray("identity", "claims", "oid"));
+            requestContext["propertySelectionPath"]!["resolutionDependencyIds"]!.Should().BeEquivalentTo(new JArray());
+
+            var countedAliasReference = RegoPolicyProjectionTests.Single(nodes, node =>
+                node.Value<string>("identifier") == "Microsoft.Network/virtualNetworks/subnets[*].name");
+            countedAliasReference["referencedCountExpressionScope"]!["type"]!.Value<string>().Should().Be("Field");
+            countedAliasReference["referencedCountExpressionScope"]!["identifier"]!.Value<string>()
+                .Should().Be("Microsoft.Network/virtualNetworks/subnets[*]");
+        }
+
+        [Fact]
+        public void RegoPolicyProjection_ExternalEvaluationSettings_LinkToAllModeledChildren()
+        {
+            var nodes = RegoPolicyProjectionTests.Project(RegoPolicyProjectionTests.PolicyDefinition)["nodes"]!;
+
+            var properties = RegoPolicyProjectionTests.Single(nodes, node => node.Value<string>("kind") == "PolicyDefinitionProperties");
+            var settings = nodes[properties.Value<int>("externalEvaluationEnforcementSettingsId")];
+
+            settings.Value<string>("kind").Should().Be("ExternalEvaluationEnforcementSettings");
+            nodes[settings.Value<int>("missingTokenActionId")].Value<string>("name").Should().Be("missingTokenAction");
+            nodes[settings.Value<int>("resultLifespanId")].Value<string>("name").Should().Be("resultLifespan");
+            nodes[settings.Value<int>("roleDefinitionIdsId")].Value<string>("name").Should().Be("roleDefinitionIds");
+
+            var endpoint = nodes[settings.Value<int>("endpointSettingsId")];
+            endpoint.Value<string>("kind").Should().Be("EndpointSettings");
+            nodes[endpoint.Value<int>("kindId")].Value<string>("name").Should().Be("kind");
+            nodes[endpoint.Value<int>("detailsId")].Value<string>("name").Should().Be("details");
         }
 
         [Fact]
@@ -252,6 +407,17 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
         private static JToken Single(JToken nodes, System.Func<JToken, bool> predicate)
         {
             return nodes.Where(predicate).Should().ContainSingle().Subject;
+        }
+
+        /// <summary>
+        /// Every id below a node, reached by following <c>childIds</c> and sorted.
+        /// </summary>
+        private static int[] Descendants(int[][] childIds, int id)
+        {
+            return childIds[id]
+                .SelectMany(childId => RegoPolicyProjectionTests.Descendants(childIds, childId).Prepend(childId))
+                .OrderBy(descendant => descendant)
+                .ToArray();
         }
     }
 }

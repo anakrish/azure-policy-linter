@@ -1,6 +1,7 @@
 package policy_linter.rules.effect_allowed_values_should_not_mix_incompatible_effects
 
 import data.policy_linter.lib.report
+import data.policy_linter.lib.text
 import data.policy_linter.lib.tree
 
 rule := {
@@ -67,12 +68,11 @@ categorized_effects(allowed_values) := [effect |
 	details_category[lower(effect)]
 ]
 
-# Known effects other than 'Disabled', first spelling wins - the C# rule's case-insensitive Distinct.
-# Audit and Deny have no details category of their own but still conflict with 'Manual'.
+# Known effects other than 'Disabled', first spelling wins. Audit and Deny have no details category
+# of their own but still conflict with 'Manual'.
 known_effects(allowed_values) := [effect |
-	some position, effect in allowed_values
+	some effect in text.distinct_ignoring_case(allowed_values)
 	is_known_effect(effect)
-	not repeats_earlier(allowed_values, position, effect)
 ]
 
 is_known_effect(effect) if {
@@ -83,13 +83,6 @@ is_known_effect(effect) if {
 is_known_effect(effect) if {
 	is_string(effect)
 	lower(effect) in {"audit", "deny"}
-}
-
-repeats_earlier(values, position, value) if {
-	some earlier, other in values
-	earlier < position
-	is_string(other)
-	lower(other) == lower(value)
 }
 
 # Sorted the way the C# rule sorts, ignoring case, keeping the original order of values that differ

@@ -15,8 +15,7 @@ rule := {
 findings contains finding if {
 	accesses := [reference.id |
 		some if_condition in tree.of_kind("IfCondition")
-		some reference in tree.of_kind("Reference")
-		tree.within(if_condition, reference)
+		some reference in tree.subtree(if_condition)
 		accesses_identity(reference)
 	]
 	count(accesses) > 0

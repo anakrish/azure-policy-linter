@@ -15,6 +15,7 @@ permissions:
 
 env:
   CI: true
+  REGORUS_VERSION: 0.4.0
   # don't print dotnet logo
   DOTNET_NOLOGO: true
   # disable telemetry (reduces dotnet tool output in logs)
@@ -43,6 +44,26 @@ jobs:
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           global-json-file: global.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@08d8ee650cb4376282104e28db76ad0249f1890f # stable (2026-08-16)
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@c2c3cd4e7d6f1f51e5f9f40d3b89150b2e4f6981 # v2.8.0 (2026-08-16)
+
+      - name: Install regorus (no LTO)
+        shell: bash
+        run: cargo install --locked --version "${{ env.REGORUS_VERSION }}" --config profile.release.lto=false regorus
+
+      - name: Add Cargo bin to PATH
+        shell: bash
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Verify regorus
+        shell: bash
+        run: regorus --version
 
       - name: Restore
         run: dotnet restore src/dirs.proj

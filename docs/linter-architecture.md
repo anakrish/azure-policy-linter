@@ -267,12 +267,19 @@ Two pieces in `src/PolicyLinter.Core/`:
   Rego rule sees are the expressions a C# rule targeting that node type would be dispatched, in the
   same order. Each node's `id` is its index in the projected array, and structural links between
   nodes (`operatorId`, `conditionIds`, `effectId`, ...) are ids, so a Rego rule follows the typed
-  tree by array lookup rather than by parsing paths. Everything the linter already resolved - alias
-  metadata, whether a reference resolves to a field, a template expression's function name - is
-  projected rather than recomputed in Rego.
+  tree by array lookup rather than by parsing paths. Visit order is a pre-order walk, so a node's
+  subtree is the contiguous id range `[id, lastDescendantId]` and containment is a comparison -
+  the Rego equivalent of visiting an expression with a C# rule's visitor. Everything the linter
+  already decided - alias metadata, whether an identifier is a field alias, how a value classifies,
+  a template expression's function name and folded value - is projected rather than recomputed in
+  Rego, and a rule reads the projected fact rather than working it out again.
 - **`RegoRuleRunner`** finds the `regorus` executable (`PATH`, `~/.cargo/bin/regorus`, or
   `REGORUS_PATH`), evaluates `data.policy_linter.findings` over every `.rego` file in the bundle, and
-  maps each finding onto a `LinterOutput`.
+  maps each finding onto a `LinterOutput`. A finding's severity is the rule's own metadata unless the
+  rule graded that finding, and the runner reports what the finding names either way - a name that
+  isn't a `Severity` value is a contract violation, not something to fall back from. A bundle that
+  fails to evaluate raises a `LinterException` carrying a `system-rule` output, so the C# findings
+  for the file survive a broken Rego rule.
 
 The shipped bundle mirrors the C# rules exactly - same identifier, title, category, severity, message
 and location - which is what makes it testable: `RegoRuleBundleTests` lints a set of policies with

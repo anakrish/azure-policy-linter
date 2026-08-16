@@ -21,6 +21,7 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
     /// </summary>
     public sealed class RegoRuleRunner
     {
+        private static readonly TimeSpan EvaluationTimeout = TimeSpan.FromSeconds(30);
         private readonly string executablePath;
         private readonly string rulesDirectory;
         private readonly string[] ruleFiles;
@@ -91,11 +92,25 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
                     ?? throw new InvalidOperationException("Failed to start the regorus process.");
                 var output = process.StandardOutput.ReadToEnd();
                 var error = process.StandardError.ReadToEnd();
-                process.WaitForExit();
+                if (!process.WaitForExit((int)RegoRuleRunner.EvaluationTimeout.TotalMilliseconds))
+                {
+                    try
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // The process exited after the timeout check and before Kill.
+                    }
+
+                    throw new LinterException(BuiltinLinterOutputs.RegoRuleEvaluationFailure(
+                        $"regorus did not complete within {RegoRuleRunner.EvaluationTimeout.TotalSeconds:0} seconds"));
+                }
 
                 if (process.ExitCode != 0)
                 {
-                    throw new InvalidOperationException($"regorus failed with exit code {process.ExitCode}: {error.Trim()}");
+                    throw new LinterException(BuiltinLinterOutputs.RegoRuleEvaluationFailure(
+                        $"regorus exited with code {process.ExitCode}: {error.Trim()}"));
                 }
 
                 return RegoRuleRunner.ParseFindings(output);
@@ -186,16 +201,17 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
 
             if (findings.Type != JTokenType.Array)
             {
-                throw new InvalidOperationException("Rego must return an array of finding objects from data.policy_linter.findings.");
+                throw new LinterException(BuiltinLinterOutputs.RegoRuleEvaluationFailure(
+                    "data.policy_linter.findings must be an array of finding objects"));
             }
 
             return findings
                 .Children<JObject>()
                 .Select(finding => new LinterOutput(
-                    RuleIdentifier: finding.Value<string>("ruleId") ?? finding.Value<string>("ruleIdentifier") ?? "rego-rule",
-                    Title: finding.Value<string>("title") ?? "Rego Rule Finding",
-                    Category: RegoRuleRunner.ParseEnum<Category>(finding.Value<string>("category"), Category.Misc),
-                    Severity: RegoRuleRunner.ParseEnum<Severity>(finding.Value<string>("severity"), Severity.Warning),
+                    RuleIdentifier: RegoRuleRunner.ReadRequiredString(finding, "ruleId"),
+                    Title: RegoRuleRunner.ReadRequiredString(finding, "title"),
+                    Category: RegoRuleRunner.ParseEnumStrict<Category>(finding, "category"),
+                    Severity: RegoRuleRunner.ParseSeverity(finding.Value<string>("severity")),
                     LineNumber: finding.Value<int?>("lineNumber"),
                     LinePosition: finding.Value<int?>("linePosition"),
                     Description: finding.Value<string>("description") ?? finding.Value<string>("message") ?? string.Empty,
@@ -205,10 +221,49 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
                 .ToArray();
         }
 
-        private static T ParseEnum<T>(string? value, T fallback)
+        private static string ReadRequiredString(JObject finding, string fieldName)
+        {
+            var value = finding.Value<string>(fieldName);
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                return value;
+            }
+
+            throw new LinterException(BuiltinLinterOutputs.RegoRuleEvaluationFailure(
+                $"a finding must include a non-empty '{fieldName}' value"));
+        }
+
+        private static T ParseEnumStrict<T>(JObject finding, string fieldName)
             where T : struct
         {
-            return Enum.TryParse(value, ignoreCase: true, out T parsed) ? parsed : fallback;
+            var value = RegoRuleRunner.ReadRequiredString(finding, fieldName);
+            return Enum.TryParse(value, ignoreCase: true, out T parsed) && Enum.IsDefined(parsed)
+                ? parsed
+                : throw new LinterException(BuiltinLinterOutputs.RegoRuleEvaluationFailure(
+                    $"a finding reports the {fieldName} '{value}', which is not one of the linter's {fieldName} values"));
+        }
+
+        /// <summary>
+        /// Reads the severity a finding reports at.
+        /// </summary>
+        /// <remarks>
+        /// A rule's severity is usually its own metadata, but a finding may carry a severity the rule chose
+        /// for that finding. The reported severity is therefore taken as written, and a name that isn't a
+        /// <see cref="Severity"/> value is a contract violation: falling back would silently report an
+        /// override as a warning. A finding that names no severity at all is reported as a warning.
+        /// </remarks>
+        /// <param name="severity">The severity name the finding carries, if any.</param>
+        private static Severity ParseSeverity(string? severity)
+        {
+            if (severity == null)
+            {
+                return Severity.Warning;
+            }
+
+            return Enum.TryParse(severity, ignoreCase: true, out Severity parsed) && Enum.IsDefined(parsed)
+                ? parsed
+                : throw new LinterException(BuiltinLinterOutputs.RegoRuleEvaluationFailure(
+                    $"a finding reports the severity '{severity}', which is not one of the linter's severity values"));
         }
     }
 }

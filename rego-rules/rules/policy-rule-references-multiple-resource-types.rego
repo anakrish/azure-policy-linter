@@ -1,6 +1,7 @@
 package policy_linter.rules.policy_rule_references_multiple_resource_types
 
 import data.policy_linter.lib.report
+import data.policy_linter.lib.text
 import data.policy_linter.lib.tree
 
 rule := {
@@ -14,7 +15,7 @@ rule := {
 findings contains finding if {
 	some if_condition in tree.of_kind("IfCondition")
 
-	resource_types := distinct_ignoring_case(referenced_resource_types(if_condition))
+	resource_types := text.distinct_ignoring_case(referenced_resource_types(if_condition))
 	count(resource_types) > 1
 
 	finding := report.finding(
@@ -30,8 +31,7 @@ findings contains finding if {
 # Resource types the condition names, in the order the policy mentions them: those a field alias
 # resolves to, and those a 'type' condition names outright.
 referenced_resource_types(if_condition) := [resource_type |
-	some node in input.nodes
-	tree.within(if_condition, node)
+	some node in tree.subtree(if_condition)
 	some resource_type in node_resource_types(node)
 ]
 
@@ -73,15 +73,4 @@ as_resource_type(value) := value if {
 	segments := split(value, "/")
 	count(segments) >= 2
 	contains(segments[0], ".")
-}
-
-distinct_ignoring_case(values) := [value |
-	some position, value in values
-	not repeats_earlier(values, position, value)
-]
-
-repeats_earlier(values, position, value) if {
-	some earlier, other in values
-	earlier < position
-	lower(other) == lower(value)
 }

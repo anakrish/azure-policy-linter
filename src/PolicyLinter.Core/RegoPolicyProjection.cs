@@ -5,10 +5,15 @@
 
 namespace Microsoft.Azure.Policy.PolicyLinter.Core
 {
+    using global::Azure.Deployments.Expression.Engines;
+    using global::Azure.Deployments.Expression.Expressions;
+    using System;
     using System.Collections.Generic;
     using System.Linq;
+    using Microsoft.Azure.Policy.PolicyLinter.Core.Extensions;
     using global::Azure.Deployments.ResourceMetadata.ApiVersion;
     using Microsoft.Azure.Policy.PolicyLinter.Core.Expressions;
+    using Microsoft.Azure.Policy.PolicyLinter.Core.Expressions.EvaluationHelpers;
     using Microsoft.Azure.Policy.PolicyLinter.Core.Metadata;
     using Microsoft.WindowsAzure.ResourceStack.Common.Extensions;
     using Newtonsoft.Json.Linq;
@@ -20,10 +25,14 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
     /// The projection is a flat array of nodes in visit order - the same traversal the engine uses to
     /// dispatch C# rules - so a Rego rule sees exactly the expressions a C# rule targeting the same node
     /// type would see. Every node carries its index as <c>id</c>, which lets a node link to its children
-    /// (<c>operatorId</c>, <c>conditionIds</c>, ...) without any path string manipulation in Rego.
+    /// (<c>operatorId</c>, <c>conditionIds</c>, ...) without any path string manipulation in Rego. Visit
+    /// order is a pre-order walk, so a node's subtree is the id range <c>[id, lastDescendantId]</c> and
+    /// containment is a comparison rather than a search.
     /// </remarks>
     public static class RegoPolicyProjection
     {
+        private static readonly IEvaluationContext BuiltInFunctionsOnlyExpressionEvaluationContext = new StaticTemplateFunctionEvaluationContext();
+
         /// <summary>
         /// Builds the Rego input document for a parsed policy definition.
         /// </summary>
@@ -40,11 +49,22 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
                 Visit = expression => nodes.Add(RegoPolicyProjection.Project(expression, ids)),
             });
 
+            if (nodes.Count != ids.Count)
+            {
+                // An expression the tree visits twice is numbered once but projected twice, which shifts
+                // every id after it away from its array index and silently mislinks the whole document.
+                throw new LinterException(BuiltinLinterOutputs.RegoRuleEvaluationFailure(
+                    $"projected {nodes.Count} nodes for {ids.Count} expressions, so a node's id is no longer its index. This indicates a bug in the linter itself"));
+            }
+
+            RegoPolicyProjection.LinkSubtrees(nodes);
+
             return new JObject
             {
                 ["filePath"] = filePath,
                 ["policy"] = JToken.Parse(rawPolicyDefinition),
                 ["apiVersionOrder"] = RegoPolicyProjection.ApiVersionOrder(definition),
+                ["nodesByKind"] = RegoPolicyProjection.NodesByKind(nodes),
                 ["nodes"] = nodes,
             };
         }
@@ -57,10 +77,50 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
             var ids = new Dictionary<PolicyExpression, int>(ReferenceEqualityComparer.Instance);
             definition.Visit(new PolicyExpressionVisitor
             {
-                Visit = expression => ids[expression] = ids.Count,
+                // TryAdd, so a repeated visit keeps the expression's first number instead of renumbering it
+                // and handing the same number to the next expression as well.
+                Visit = expression => ids.TryAdd(expression, ids.Count),
             });
 
             return ids;
+        }
+
+        /// <summary>
+        /// Fills in the links that are only known once every node exists: each node's parent, and the last
+        /// id in its subtree.
+        /// </summary>
+        /// <remarks>
+        /// Ids are assigned in visit order, which is a pre-order walk, so a node's subtree is the contiguous
+        /// id range <c>[id, lastDescendantId]</c>. That range is what Rego tests containment with - a path
+        /// prefix match would report <c>allOf[10]</c> as sitting inside <c>allOf[1]</c>.
+        /// </remarks>
+        private static void LinkSubtrees(JArray nodes)
+        {
+            // Children are visited after their parent, so walking backwards means a node's own subtree is
+            // already resolved by the time it is folded into its parent's.
+            for (var id = nodes.Count - 1; id >= 0; id--)
+            {
+                var lastDescendantId = id;
+                foreach (var childId in nodes[id]["childIds"]!.Values<int>())
+                {
+                    nodes[childId]["parentId"] = id;
+                    lastDescendantId = Math.Max(lastDescendantId, nodes[childId].Value<int>("lastDescendantId"));
+                }
+
+                nodes[id]["lastDescendantId"] = lastDescendantId;
+            }
+        }
+
+        /// <summary>
+        /// Indexes the node ids by node kind, in visit order. Selecting every node of a kind is the first
+        /// thing almost every rule does, so the projection indexes it instead of having each rule scan.
+        /// </summary>
+        private static JObject NodesByKind(JArray nodes)
+        {
+            return new JObject(nodes
+                .GroupBy(node => node.Value<string>("kind")!)
+                .Select(kind => new JProperty(kind.Key, new JArray(kind.Select(node => node.Value<int>("id")).ToArray())))
+                .ToArray());
         }
 
         /// <summary>
@@ -87,6 +147,8 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
 
         private static JObject Project(PolicyExpression expression, Dictionary<PolicyExpression, int> ids)
         {
+            var links = new NodeLinks(Ids: ids, ChildIds: new List<int>());
+
             var node = new JObject
             {
                 ["id"] = ids[expression],
@@ -95,64 +157,70 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
                 ["pathSegments"] = new JArray(expression.PathSegments.AsEnumerable()),
                 ["lineNumber"] = expression.LineNumber,
                 ["linePosition"] = expression.LinePosition,
-                ["parentId"] = RegoPolicyProjection.Id(expression.Parent, ids),
+                ["parentId"] = JValue.CreateNull(),
+                ["lastDescendantId"] = JValue.CreateNull(),
             };
 
             switch (expression)
             {
                 case PolicyDefinition definition:
-                    node["nameId"] = RegoPolicyProjection.Id(definition.Name, ids);
-                    node["propertiesId"] = RegoPolicyProjection.Id(definition.Properties, ids);
+                    node["nameId"] = RegoPolicyProjection.Child(definition.Name, links);
+                    node["propertiesId"] = RegoPolicyProjection.Child(definition.Properties, links);
                     break;
 
                 case PolicyDefinitionProperties properties:
-                    node["displayNameId"] = RegoPolicyProjection.Id(properties.DisplayName, ids);
-                    node["descriptionId"] = RegoPolicyProjection.Id(properties.Description, ids);
-                    node["policyTypeId"] = RegoPolicyProjection.Id(properties.PolicyType, ids);
-                    node["modeId"] = RegoPolicyProjection.Id(properties.Mode, ids);
-                    node["metadataId"] = RegoPolicyProjection.Id(properties.Metadata, ids);
-                    node["versionId"] = RegoPolicyProjection.Id(properties.Version, ids);
-                    node["policyRuleId"] = RegoPolicyProjection.Id(properties.PolicyRule, ids);
-                    node["parameterIds"] = RegoPolicyProjection.Ids(properties.Parameters?.Values, ids);
+                    node["displayNameId"] = RegoPolicyProjection.Child(properties.DisplayName, links);
+                    node["descriptionId"] = RegoPolicyProjection.Child(properties.Description, links);
+                    node["policyTypeId"] = RegoPolicyProjection.Child(properties.PolicyType, links);
+                    node["modeId"] = RegoPolicyProjection.Child(properties.Mode, links);
+                    node["metadataId"] = RegoPolicyProjection.Child(properties.Metadata, links);
+                    node["versionId"] = RegoPolicyProjection.Child(properties.Version, links);
+                    node["policyRuleId"] = RegoPolicyProjection.Child(properties.PolicyRule, links);
+                    node["parameterIds"] = RegoPolicyProjection.Children(properties.Parameters?.Values, links);
+                    node["externalEvaluationEnforcementSettingsId"] =
+                        RegoPolicyProjection.Child(properties.ExternalEvaluationEnforcementSettings, links);
                     break;
 
                 case PolicyRule policyRule:
-                    node["ifId"] = RegoPolicyProjection.Id(policyRule.If, ids);
-                    node["thenId"] = RegoPolicyProjection.Id(policyRule.Then, ids);
+                    node["ifId"] = RegoPolicyProjection.Child(policyRule.If, links);
+                    node["thenId"] = RegoPolicyProjection.Child(policyRule.Then, links);
                     break;
 
                 case IfCondition ifCondition:
-                    node["conditionId"] = RegoPolicyProjection.Id(ifCondition.Condition, ids);
+                    node["conditionId"] = RegoPolicyProjection.Child(ifCondition.Condition, links);
                     break;
 
                 case ThenExpression then:
-                    node["effectId"] = RegoPolicyProjection.Id(then.Effect, ids);
+                    node["effectId"] = RegoPolicyProjection.Child(then.Effect, links);
                     break;
 
                 case Quantifier quantifier:
                     node["quantifier"] = RegoPolicyProjection.QuantifierName(quantifier);
-                    node["conditionIds"] = RegoPolicyProjection.Ids(RegoPolicyProjection.QuantifierConditions(quantifier), ids);
+                    node["conditionIds"] = RegoPolicyProjection.Children(RegoPolicyProjection.QuantifierConditions(quantifier), links);
                     break;
 
                 case LeafCondition leaf:
-                    node["fieldId"] = RegoPolicyProjection.Id(leaf.Field, ids);
-                    node["valueId"] = RegoPolicyProjection.Id(leaf.Value, ids);
-                    node["countId"] = RegoPolicyProjection.Id(leaf.Count, ids);
-                    node["operatorId"] = RegoPolicyProjection.Id(leaf.Operator, ids);
+                    node["fieldId"] = RegoPolicyProjection.Child(leaf.Field, links);
+                    node["valueId"] = RegoPolicyProjection.Child(leaf.Value, links);
+                    node["countId"] = RegoPolicyProjection.Child(leaf.Count, links);
+                    node["operatorId"] = RegoPolicyProjection.Child(leaf.Operator, links);
                     break;
 
                 case Count count:
-                    node["enumeratedArrayId"] = RegoPolicyProjection.Id(count.EnumeratedArray, ids);
-                    node["nameId"] = RegoPolicyProjection.Id(count.Name, ids);
-                    node["whereId"] = RegoPolicyProjection.Id(count.Where, ids);
+                    node["enumeratedArrayId"] = RegoPolicyProjection.Child(count.EnumeratedArray, links);
+                    node["nameId"] = RegoPolicyProjection.Child(count.Name, links);
+                    node["whereId"] = RegoPolicyProjection.Child(count.Where, links);
+                    node["scope"] = RegoPolicyProjection.CountScope(count.CountExpressionScope);
                     break;
 
                 case Property property:
                     node["name"] = property.Name;
                     node["value"] = property.Value?.DeepClone();
+                    node["stringValue"] = property.Value?.ToString();
+                    node["valueKind"] = RegoPolicyProjection.ClassifyValue(property.Value);
                     node["hasLiteralValue"] = property.HasLiteralValue;
-                    node["fieldReferenceId"] = RegoPolicyProjection.Id(property.FieldAccessorReference, ids);
-                    node["languageExpressionIds"] = RegoPolicyProjection.Ids(property.LanguageExpressions, ids);
+                    node["fieldReferenceId"] = RegoPolicyProjection.Child(property.FieldAccessorReference, links);
+                    node["languageExpressionIds"] = RegoPolicyProjection.Children(property.LanguageExpressions, links);
                     break;
 
                 case Parameter parameter:
@@ -170,7 +238,14 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
                     node["identifier"] = reference.Identifier;
                     node["isResolved"] = reference.IsResolved;
                     node["isResolvedFieldReference"] = reference.IsResolvedFieldReference();
-                    node["propertySelectionPath"] = RegoPolicyProjection.PropertySelectionPath(reference);
+                    node["isFieldAlias"] = FieldPathHelper.IsFieldAlias(reference.Identifier);
+                    node["isArrayAlias"] = FieldPathHelper.IsArrayAlias(reference.Identifier);
+                    node["aliasResourceType"] = FieldPathHelper.FieldAliasHasFullyQualifiedResourceType(reference.Identifier)
+                        ? FieldPathHelper.GetFieldAliasFullyQualifiedResourceType(reference.Identifier)
+                        : null;
+                    node["resolutionDependencyIds"] = RegoPolicyProjection.Children(reference.ResolutionDependencies, links);
+                    node["referencedCountExpressionScope"] = RegoPolicyProjection.CountScope(reference.ReferencedCountExpressionScope);
+                    node["propertySelectionPath"] = RegoPolicyProjection.PropertySelectionPath(reference, links);
                     node["resourcePropertyMetadata"] = new JArray(
                         reference.ResourcePropertyMetadata.Select(RegoPolicyProjection.PropertyMetadata));
                     break;
@@ -178,10 +253,27 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
                 case TemplateLanguageExpression languageExpression:
                     node["expression"] = languageExpression.Expression;
                     node["functionName"] = languageExpression.TryGetFunctionName(out var functionName) ? functionName : null;
+                    node["referenceKind"] = languageExpression.ReferenceKind?.ToString();
                     node["parameterName"] = languageExpression.IsSimpleParameterReference(out var parameterName) ? parameterName : null;
-                    node["referenceIds"] = RegoPolicyProjection.Ids(languageExpression.References, ids);
+                    node["hasUnresolvedReferences"] = languageExpression.HasUnresolvedReferences();
+                    node["evaluatedStringValue"] = RegoPolicyProjection.EvaluatedStringValue(languageExpression);
+                    node["referenceIds"] = RegoPolicyProjection.Children(languageExpression.References, links);
+                    break;
+
+                case ExternalEvaluationEnforcementSettings settings:
+                    node["missingTokenActionId"] = RegoPolicyProjection.Child(settings.MissingTokenAction, links);
+                    node["resultLifespanId"] = RegoPolicyProjection.Child(settings.ResultLifespan, links);
+                    node["roleDefinitionIdsId"] = RegoPolicyProjection.Child(settings.RoleDefinitionIds, links);
+                    node["endpointSettingsId"] = RegoPolicyProjection.Child(settings.EndpointSettings, links);
+                    break;
+
+                case EndpointSettings endpointSettings:
+                    node["kindId"] = RegoPolicyProjection.Child(endpointSettings.Kind, links);
+                    node["detailsId"] = RegoPolicyProjection.Child(endpointSettings.Details, links);
                     break;
             }
+
+            node["childIds"] = new JArray(links.ChildIds);
 
             return node;
         }
@@ -203,7 +295,7 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
             };
         }
 
-        private static JObject? PropertySelectionPath(Reference reference)
+        private static JObject? PropertySelectionPath(Reference reference, NodeLinks links)
         {
             return reference.PropertySelectionPath == null
                 ? null
@@ -211,7 +303,55 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
                 {
                     ["path"] = new JArray(reference.PropertySelectionPath.Path),
                     ["isResolved"] = reference.PropertySelectionPath.IsResolved,
+                    ["resolutionDependencyIds"] = RegoPolicyProjection.Children(reference.PropertySelectionPath.ResolutionDependencies, links),
                 };
+        }
+
+        private static JObject? CountScope(CountExpressionScope? scope)
+        {
+            return scope == null
+                ? null
+                : new JObject
+                {
+                    ["type"] = scope.Type.ToString(),
+                    ["identifier"] = scope.Identifier,
+                };
+        }
+
+        private static string ClassifyValue(JToken? value)
+        {
+            if (value == null || value.Type == JTokenType.Null)
+            {
+                return "null";
+            }
+
+            return value.Type switch
+            {
+                JTokenType.Integer or JTokenType.Float => "number",
+                JTokenType.Boolean => "boolean",
+                JTokenType.Array => "array",
+                JTokenType.Object => "object",
+                JTokenType.String => value.Value<string>()!.TryParseISO8601UniversalDateTime(out _) ? "date" : "string",
+                _ => "unknown",
+            };
+        }
+
+        private static string? EvaluatedStringValue(TemplateLanguageExpression languageExpression)
+        {
+            if (languageExpression.HasUnresolvedReferences())
+            {
+                return null;
+            }
+
+            try
+            {
+                var parsed = ExpressionsEngine.ParseLanguageExpression(languageExpression.Expression);
+                return parsed.EvaluateExpression(BuiltInFunctionsOnlyExpressionEvaluationContext).ToString();
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static string QuantifierName(Quantifier quantifier)
@@ -240,18 +380,37 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Core
         /// expression, for example, deliberately doesn't visit its references a second time. Unvisited
         /// expressions have no node in the projection, so they have no id to link to either.
         /// </remarks>
-        private static JToken Id(PolicyExpression? expression, Dictionary<PolicyExpression, int> ids)
+        private static JToken Child(PolicyExpression? expression, NodeLinks links)
         {
-            return expression != null && ids.TryGetValue(expression, out var id) ? id : JValue.CreateNull();
+            if (expression == null || !links.Ids.TryGetValue(expression, out var id))
+            {
+                return JValue.CreateNull();
+            }
+
+            links.ChildIds.Add(id);
+
+            return id;
         }
 
-        private static JArray Ids<T>(IEnumerable<T>? expressions, Dictionary<PolicyExpression, int> ids)
+        private static JArray Children<T>(IEnumerable<T>? expressions, NodeLinks links)
             where T : PolicyExpression
         {
             return new JArray(expressions
                 .CoalesceEnumerable()
-                .Select(expression => ids.TryGetValue(expression, out var id) ? (int?)id : null)
-                .Where(id => id != null));
+                .Select(expression => RegoPolicyProjection.Child(expression, links))
+                .Where(id => id.Type != JTokenType.Null)
+                .ToArray());
         }
+
+        /// <summary>
+        /// The expression numbering, and the links the node currently being projected has made.
+        /// </summary>
+        /// <remarks>
+        /// Every link a node emits points at an expression the tree visits from it, so the links a node
+        /// makes are exactly its children. Collecting them as they are emitted is what lets the projection
+        /// publish <c>childIds</c>, <c>parentId</c> and <c>lastDescendantId</c> without a second, separately
+        /// maintained description of the tree's shape.
+        /// </remarks>
+        private sealed record NodeLinks(Dictionary<PolicyExpression, int> Ids, List<int> ChildIds);
     }
 }

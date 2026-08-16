@@ -14,6 +14,8 @@ directory is loaded, and the query is `data.policy_linter.findings`.
 
 Findings from the Rego bundle are added to the findings the C# rules produce. Running both against
 the same policy therefore reports each finding twice - the flag adds rules, it doesn't replace them.
+A bundle that fails to evaluate is reported as one `system-rule` finding; the findings from the C#
+rules are still returned.
 
 ## Layout
 
@@ -24,6 +26,7 @@ the same policy therefore reports each finding twice - the flag adds rules, it d
 | `lib/report.rego` | The finding shape. |
 | `lib/aliases.rego` | API version ordering for resolved field aliases. |
 | `lib/effects.rego` | Effect facts shared by the effect rules. |
+| `lib/text.rego` | Case-insensitive comparison over lists of values. |
 | `rules/<rule-identifier>.rego` | One rule, in `package policy_linter.rules.<rule_identifier>`. |
 
 A rule package defines its own `rule` metadata object and contributes to a `findings` set. Adding a
@@ -39,25 +42,49 @@ into the document rules evaluate:
 | `filePath` | The absolute path of the policy being linted, or null. |
 | `policy` | The original policy JSON, untouched. |
 | `apiVersionOrder` | Every API version the policy's aliases mention, oldest to newest by the resource metadata catalog's own comparison. |
+| `nodesByKind` | The ids of every node of each kind, in visit order. `tree.of_kind` reads it. |
 | `nodes` | Every policy expression, in the order the engine visits them. |
 
 Nodes are the same expressions the C# rules are dispatched: `PolicyDefinition`,
 `PolicyDefinitionProperties`, `PolicyRule`, `IfCondition`, `ThenExpression`, `Quantifier`,
 `LeafCondition`, `Count`, `Property`, `Parameter`, `Reference`, `TemplateLanguageExpression`.
 
-Every node carries `id`, `kind`, `path`, `pathSegments`, `lineNumber`, `linePosition` and
-`parentId`. A node's `id` is its index in `nodes`, so following a link is an array lookup -
-`tree.node(id)`. Links follow the shape of the typed tree: a `LeafCondition` has `fieldId`,
-`valueId`, `countId` and `operatorId`; a `Quantifier` has `quantifier` and an ordered
-`conditionIds`; a `ThenExpression` has `effectId`; a `Property` has `name`, `value`,
-`hasLiteralValue`, `fieldReferenceId` and `languageExpressionIds`; a `Reference` carries
-`referenceKind`, `identifier`, `isResolved`, `isResolvedFieldReference`, `propertySelectionPath`
-and `resourcePropertyMetadata`.
+Every node carries `id`, `kind`, `path`, `pathSegments`, `lineNumber`, `linePosition`, and the
+structural links `parentId`, `childIds` and `lastDescendantId`. A node's `id` is its index in
+`nodes`, so following a link is an array lookup - `tree.node(id)`. Ids are handed out in visit order,
+which is a pre-order walk, so a node's subtree is the id range `[id, lastDescendantId]`:
+`tree.subtree(node)` enumerates it, and asking whether a node sits inside another's subtree is a
+comparison of ids rather than a path prefix match.
 
-Anything the linter already resolved is projected rather than recomputed: alias metadata (API
-versions, existence, type, read-only/required/conditional flags, default path), whether a reference
-resolves to a field, the parsed function name of a template expression, and the parameter name of a
-bare `[parameters('x')]` reference.
+Typed links follow the shape of the typed tree: a `LeafCondition` has `fieldId`, `valueId`,
+`countId` and `operatorId`; a `Quantifier` has `quantifier` and ordered `conditionIds`; a `Count`
+has `enumeratedArrayId`, `nameId`, `whereId`, and `scope` (`type` + `identifier`); a
+`ThenExpression` has `effectId`; `PolicyDefinitionProperties` has
+`externalEvaluationEnforcementSettingsId`; an `ExternalEvaluationEnforcementSettings` node links to
+`missingTokenActionId`, `resultLifespanId`, `roleDefinitionIdsId`, `endpointSettingsId`; an
+`EndpointSettings` node links to `kindId` and `detailsId`; a `Property` has `name`, `value`,
+`stringValue`, `valueKind`, `hasLiteralValue`, `fieldReferenceId` and `languageExpressionIds`; a
+`Reference` carries `referenceKind`, `identifier`, `isResolved`, `isResolvedFieldReference`,
+`isFieldAlias`, `isArrayAlias`, `aliasResourceType`, `resolutionDependencyIds`,
+`referencedCountExpressionScope`, `propertySelectionPath` (`path`, `isResolved`,
+`resolutionDependencyIds`) and `resourcePropertyMetadata`; a `TemplateLanguageExpression` carries
+`functionName`, `referenceKind`, `parameterName`, `hasUnresolvedReferences`,
+`evaluatedStringValue`, and `referenceIds`.
+
+Anything the linter already decided is projected rather than recomputed, and a rule reads the
+projected fact instead of working it out again - that is what keeps the C# and Rego expressions of a
+rule from drifting apart:
+
+- Alias metadata (API versions, existence, type, read-only/required/conditional flags, default
+  path), and `isFieldAlias`/`isArrayAlias`/`aliasResourceType` - rather than parsing the identifier.
+- `valueKind`, which classifies an operand the way the linter does, dates included - rather than a
+  regular expression over the value.
+- `stringValue`, the operand as the linter stringifies it - rather than matching string operands
+  only.
+- A template expression's parsed `functionName`, the `parameterName` of a bare `[parameters('x')]`
+  reference, and the `evaluatedStringValue` of one the linter can fold on its own - rather than
+  reading the expression text.
+- The subtree id range - rather than comparing paths.
 
 ## The finding contract
 
@@ -67,20 +94,37 @@ A finding is an object with `ruleId`, `title`, `category`, `severity`, `descript
 `details`, an arbitrary JSON object the linter keeps as structured output - the rules in this bundle
 don't use it, since they report exactly what their C# counterparts report.
 
+### Severity
+
+A finding's severity is the rule's own metadata: `report.finding(rule, node, description)` reads
+`rule.severity`, which is how every rule in this bundle reports, and it is what keeps the bundle at
+parity with the C# rules.
+
+A rule that grades what it found reports at a severity it picks per finding instead:
+
+```rego
+report.finding_with_severity(rule, node, description, "Error")
+```
+
+The override is the finding's severity as written - the linter doesn't reconcile it with the rule's
+metadata. It has to name a `Severity` value (`Informational`, `Warning`, `Error`, `Critical`); a
+bundle that emits anything else is reported as a failed evaluation rather than quietly graded down
+to a warning. A finding that names no severity at all is reported as a warning.
+
 ## Parity
 
 `RegoRuleBundleTests` (`src/Tests/LinterTests/`) lints a set of policies with the C# rules and with
 this bundle, asserts the two sets of findings are equal, and asserts that the policies between them
-trigger every rule the linter ships. The tests skip when `regorus` isn't installed.
+trigger every rule - both every rule the linter ships in C# and every rule file in this bundle. The
+tests skip when `regorus` isn't installed.
 
 Known divergences, all of them in inputs the policy engine wouldn't accept either:
 
-- **Operands that are not JSON strings.** The C# rules stringify an operand before matching it; the
-  Rego rules only match string operands. Reachable only with something like
-  `{ "field": "type", "like": 5 }`.
-- **Date detection.** `ordering-operator-on-incompatible-field-type` recognizes a date operand with
-  a regular expression covering the universal ISO 8601 forms .NET accepts. It doesn't check calendar
-  validity, so `2024-02-30T00:00:00Z` counts as a date.
+- **A `type` operand that is not a JSON string.** `policy-rule-references-multiple-resource-types`
+  reads a resource type out of a string operand only, where the C# rule stringifies the operand
+  first and reads one out of the JSON text of an object or array too: it finds two resource types
+  in `{ "field": "type", "in": [ "Microsoft.Storage/storageAccounts", { "a.b": "x/y" } ] }` where
+  the Rego rule finds one.
 - **Ties in API version ordering.** Both sides order API versions with the catalog's comparison; if
   two different version strings compare equal, the order they appear in a message is arbitrary on
   both sides and need not agree.

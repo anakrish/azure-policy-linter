@@ -6,8 +6,6 @@
 namespace Microsoft.Azure.Policy.PolicyLinter.Tests
 {
     using System;
-    using System.Collections.Generic;
-    using System.IO;
     using System.Linq;
     using FluentAssertions;
     using global::Azure.Deployments.ResourceMetadata.Offline;
@@ -133,6 +131,24 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
                   }"
             ),
             (
+                "stringified and date operands",
+                @"{
+                    ""properties"": {
+                      ""mode"": ""All"",
+                      ""policyRule"": {
+                        ""if"": {
+                          ""allOf"": [
+                            { ""field"": ""type"", ""like"": 5 },
+                            { ""field"": ""Microsoft.KeyVault/vaults/softDeleteRetentionInDays"", ""greater"": ""2024-01-01T00:00:00Z"" },
+                            { ""field"": ""Microsoft.KeyVault/vaults/softDeleteRetentionInDays"", ""less"": ""2024-02-30T00:00:00Z"" }
+                          ]
+                        },
+                        ""then"": { ""effect"": ""audit"" }
+                      }
+                    }
+                  }"
+            ),
+            (
                 "double negated role assignment type",
                 @"{
                     ""properties"": {
@@ -162,8 +178,9 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
         public void RegoRuleBundle_ReportsTheSameFindingsAsTheCSharpRules(string scenario, string policyDefinition)
         {
             scenario.Should().NotBeEmpty();
+            RegoRuleBundle.EnsureEvaluable();
 
-            var regoResults = RegoRuleBundleTests.LintWithRegoRules(policyDefinition);
+            var regoResults = RegoRuleBundle.Lint(RegoRuleBundleTests.TypeMetadata, policyDefinition);
             var expected = RegoRuleBundleTests.LintWithCSharpRules(policyDefinition);
 
             expected.Should().NotBeEmpty("a policy that triggers no rule proves nothing about the port");
@@ -173,8 +190,10 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
         [Fact]
         public void RegoRuleBundle_CoversEveryRuleTheLinterShips()
         {
+            RegoRuleBundle.EnsureEvaluable();
+
             var reported = RegoRuleBundleTests.TestPolicies
-                .SelectMany(policy => RegoRuleBundleTests.LintWithRegoRules(policy.PolicyDefinition))
+                .SelectMany(policy => RegoRuleBundle.Lint(RegoRuleBundleTests.TypeMetadata, policy.PolicyDefinition))
                 .Select(result => result.RuleIdentifier)
                 .ToHashSet(StringComparer.Ordinal);
 
@@ -183,21 +202,12 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
                 .ToHashSet(StringComparer.Ordinal);
 
             reported.Should().Contain(shipped);
+            reported.Should().Contain(RegoRuleBundle.RuleIdentifiers, "every rule file in the bundle is a rule the tests exercise");
         }
 
         private static LinterOutput[] LintWithCSharpRules(string policyDefinition)
         {
             var linter = new PolicyLinter(rules: RegoRuleBundleTests.CSharpRules(), metadata: RegoRuleBundleTests.TypeMetadata);
-
-            return linter.Lint(policyDefinition);
-        }
-
-        private static LinterOutput[] LintWithRegoRules(string policyDefinition)
-        {
-            var linter = new PolicyLinter(
-                rules: Array.Empty<ILinterRule>(),
-                metadata: RegoRuleBundleTests.TypeMetadata,
-                regoRules: RegoRuleBundleTests.RegoRuleRunner());
 
             return linter.Lint(policyDefinition);
         }
@@ -209,36 +219,6 @@ namespace Microsoft.Azure.Policy.PolicyLinter.Tests
                 .Where(type => !type.IsAbstract && !type.IsInterface && typeof(ILinterRule).IsAssignableFrom(type))
                 .Select(type => (ILinterRule)Activator.CreateInstance(type)!)
                 .ToArray();
-        }
-
-        private static RegoRuleRunner RegoRuleRunner()
-        {
-            try
-            {
-                return new RegoRuleRunner(rulesDirectory: RegoRuleBundleTests.BundleDirectory());
-            }
-            catch (InvalidOperationException exception)
-            {
-                Assert.Skip($"The Rego rule bundle can't be evaluated: {exception.Message}");
-                throw;
-            }
-        }
-
-        /// <summary>
-        /// Finds the repository's Rego bundle by walking up from the test binaries.
-        /// </summary>
-        private static string BundleDirectory()
-        {
-            for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory != null; directory = directory.Parent)
-            {
-                var bundle = Path.Combine(directory.FullName, "rego-rules");
-                if (File.Exists(Path.Combine(bundle, "main.rego")))
-                {
-                    return bundle;
-                }
-            }
-
-            throw new DirectoryNotFoundException("The 'rego-rules' bundle was not found above the test binaries.");
         }
     }
 }

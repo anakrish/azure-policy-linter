@@ -31,7 +31,9 @@ findings contains finding if {
 	group.exists
 	is_known_type(group.type)
 
-	condition_type := value_type(operator.value)
+	# The value kind the linter classified the operand as - the condition type the comparison produces,
+	# and how the message names it. Recognizing a date is .NET's date parsing, so the linter does it.
+	condition_type := operator.valueKind
 	not orderable(group.type, condition_type)
 
 	finding := report.finding(
@@ -63,34 +65,6 @@ is_known_type(field_type) if {
 	not lower(field_type) in {"notspecified", "any"}
 }
 
-# The condition type a literal comparison value produces. It is also how the failure message names it.
-value_type(value) := "number" if is_number(value)
-
-value_type(value) := "date" if {
-	is_string(value)
-	is_utc_iso8601(value)
-}
-
-value_type(value) := "string" if {
-	is_string(value)
-	not is_utc_iso8601(value)
-}
-
-value_type(value) := type_name(value) if {
-	not is_number(value)
-	not is_string(value)
-}
-
 field_type_name(field_type) := "number" if lower(field_type) in numeric_types
 
 field_type_name(field_type) := lower(field_type) if not lower(field_type) in numeric_types
-
-# The universal ISO 8601 forms the policy engine reads as a date: seconds precision with an optional
-# fraction and a 'Z', or the round-trip form with a seven digit fraction and a UTC offset.
-is_utc_iso8601(value) if {
-	regex.match(`^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,7})?Z$`, value)
-}
-
-is_utc_iso8601(value) if {
-	regex.match(`^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{7}[+-]([01]\d|2[0-3]):[0-5]\d$`, value)
-}

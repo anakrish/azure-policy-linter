@@ -23,7 +23,7 @@ findings contains finding if {
 
 	reference := tree.field_reference(leaf)
 	reference.isResolvedFieldReference
-	tree.is_field_alias(reference.identifier)
+	reference.isFieldAlias
 
 	some group in reference.resourcePropertyMetadata
 	group.exists
